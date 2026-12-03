@@ -681,134 +681,58 @@ function wrapImportedWordHtmlSections(htmlContent) {
         const file = event.target.files && event.target.files[0];
         if (!file) return;
 
-        const supportedExtension = /\.(docx|doc|html?|txt)$/i.test(file.name);
-        if (!supportedExtension) {
-            setGeneralReadyFileStatus('Formato não reconhecido. Use um .doc/.docx gerado pelo sistema ou um arquivo .html/.htm.', true);
+        const isDocx = /\.docx$/i.test(file.name);
+        const isHtml = /\.(html?|htm)$/i.test(file.name);
+        if (!isDocx && !isHtml) {
+            setGeneralReadyFileStatus('Formato não reconhecido. Use um .docx ou .html/.htm. Para arquivos Word antigos, salve uma cópia como .docx.', true);
             event.target.value = '';
             return;
         }
 
+        setGeneralReadyFileStatus('Lendo o arquivo e extraindo as imagens...');
         try {
-            const fileContent = /\.docx$/i.test(file.name)
-                ? await extractHtmlFromGeneratedDocx(file)
-                : await file.text();
+            const fileContent = isDocx ? await extractHtmlFromGeneratedDocx(file) : await file.text();
             const parsedDocument = new DOMParser().parseFromString(fileContent, 'text/html');
-            const body = parsedDocument.body;
-            const titleElement = body.querySelector('h1');
-            const allSections = Array.from(body.querySelectorAll('section'));
-            const metadataContainer = body.querySelector('.metadata');
 
-            if (!titleElement && !allSections.length && !body.textContent.trim()) {
-                throw new Error('O arquivo não contém um relatório HTML válido.');
+            // Nesta área, o arquivo existente serve como origem das FOTOS.
+            // Os textos não são importados: o usuário os adiciona manualmente em "Adicionar seção".
+            const imageElements = Array.from(parsedDocument.querySelectorAll('img'));
+            const imageDataUrls = imageElements
+                .map(img => img.getAttribute('src') || img.src || '')
+                .filter(src => /^data:image\/(?:png|jpe?g|gif|webp);base64,/i.test(src));
+
+            const importedImages = await Promise.all(imageDataUrls.map(dataUrl =>
+                new Promise((resolve, reject) => {
+                    try {
+                        resizeAndCompressImage(dataUrl, 600, (compressedUrl, aspect) => {
+                            if (!compressedUrl) {
+                                reject(new Error('Uma das imagens não pôde ser processada.'));
+                                return;
+                            }
+                            resolve({ url: compressedUrl, aspect: aspect || 1 });
+                        });
+                    } catch (error) {
+                        reject(error);
+                    }
+                })
+            ));
+
+            if (!importedImages.length) {
+                throw new Error('Não encontrei imagens incorporadas neste arquivo. Selecione um .docx com as fotos inseridas no próprio documento.');
             }
 
-            const metadataParagraphs = Array.from((metadataContainer || body).querySelectorAll('p'));
-            const readMetadata = labels => {
-                const paragraph = metadataParagraphs.find(item => {
-                    const text = item.textContent.trim().toLocaleLowerCase('pt-BR');
-                    return labels.some(label => text.startsWith(label.toLocaleLowerCase('pt-BR') + ':'));
-                });
-                if (!paragraph) return '';
-                const text = paragraph.textContent.trim();
-                return text.slice(text.indexOf(':') + 1).trim();
-            };
-
-            document.getElementById('general-report-title').value = titleElement ? titleElement.textContent.trim() : '';
-            document.getElementById('general-report-event').value = readMetadata(['Evento / local']);
-            document.getElementById('general-report-author').value = readMetadata(['Responsável']);
-            document.getElementById('general-report-participants').value = readMetadata(['Participantes / presentes']);
-
-            const importedDates = readMetadata(['Data', 'Datas']).split(',').map(value => parseImportedDate(value)).filter(Boolean);
-            generalDatesContainer.innerHTML = '';
-            if (importedDates.length) importedDates.forEach(value => addGeneralDate(value));
-            else addGeneralDate();
-
-            const participantSection = allSections.find(section => {
-                const heading = section.querySelector('h2');
-                return section.classList.contains('participant-photo') ||
-                    (heading && heading.textContent.trim().toLocaleLowerCase('pt-BR') === 'foto dos participantes');
-            });
-            const participantImage = participantSection && participantSection.querySelector('img');
-            generalParticipantPhoto = null;
-            if (participantImage) {
-                const imageUrl = participantImage.getAttribute('src') || '';
-                if (imageUrl.startsWith('data:image/')) {
-                    generalParticipantPhoto = {
-                        url: imageUrl,
-                        aspect: await getImageAspectFromDataUrl(imageUrl, getImageAspectFromElement(participantImage))
-                    };
-                }
-            }
-            renderGeneralParticipantPhoto();
-
-            const gallerySection = allSections.find(section => {
-                const heading = section.querySelector('h2');
-                return heading && /registros fotográficos|^fotos$/i.test(heading.textContent.trim());
-            });
-            const galleryImages = gallerySection ? Array.from(gallerySection.querySelectorAll('img')) : [];
-            uploadedImages = await Promise.all(galleryImages
-                .map(img => ({ url: img.getAttribute('src') || '', fallbackAspect: getImageAspectFromElement(img) }))
-                .filter(image => image.url.startsWith('data:image/'))
-                .map(async image => ({
-                    url: image.url,
-                    aspect: await getImageAspectFromDataUrl(image.url, image.fallbackAspect)
-                })));
+            // Acrescenta as fotos à galeria "Anexar Fotos de Evidência", sem alterar textos ou seções.
+            uploadedImages.push(...importedImages);
+            importedGeneralFileName = file.name;
             renderImagePreviews();
 
-            generalSectionsContainer.innerHTML = '';
-            generalSectionCounter = 0;
-            const editableSections = allSections.filter(section => {
-                if (section === participantSection || section === gallerySection) return false;
-                return Boolean(section.querySelector('h2'));
-            });
-
-            editableSections.forEach(section => {
-                const heading = section.querySelector('h2');
-                const editorContent = section.querySelector('.section-content');
-                const sectionTitle = heading ? heading.textContent.trim() : 'Informações';
-                addGeneralSection(sectionTitle || 'Informações');
-                const editor = generalSectionsContainer.lastElementChild.querySelector('.general-section-editor');
-
-                if (editorContent) {
-                    editor.innerHTML = sanitizeEditorHtml(editorContent.innerHTML);
-                } else {
-                    const contentWrapper = document.createElement('div');
-                    Array.from(section.childNodes).forEach(node => {
-                        if (node.nodeType === Node.ELEMENT_NODE && node === heading) return;
-                        if (node.nodeType === Node.ELEMENT_NODE && node.tagName === 'TABLE') return;
-                        contentWrapper.appendChild(node.cloneNode(true));
-                    });
-                    editor.innerHTML = sanitizeEditorHtml(contentWrapper.innerHTML);
-                }
-            });
-
-            if (!editableSections.length) {
-                const contentNodes = Array.from(body.children).filter(node =>
-                    !['H1', 'STYLE', 'SCRIPT'].includes(node.tagName) &&
-                    node !== metadataContainer &&
-                    !allSections.includes(node)
-                );
-                if (contentNodes.length) {
-                    addGeneralSection('Conteúdo importado');
-                    const editor = generalSectionsContainer.lastElementChild.querySelector('.general-section-editor');
-                    editor.innerHTML = sanitizeEditorHtml(contentNodes.map(node => node.outerHTML || node.textContent).join(''));
-                } else {
-                    addGeneralSection('Observações');
-                }
-            }
-
-            importedGeneralFileName = file.name;
-            generalReportOutput.innerHTML = '';
-            const inlineImages = generalSectionsContainer.querySelectorAll('.general-section-editor img').length;
-            let statusMessage = file.name + ' carregado. ' + editableSections.length + ' seção(ões), ' +
-                uploadedImages.length + ' foto(s) na galeria';
-            if (generalParticipantPhoto) statusMessage += ' e foto dos participantes';
-            if (inlineImages) statusMessage += ', além de ' + inlineImages + ' imagem(ns) dentro do texto';
-            statusMessage += '. Edite os campos e clique em “Gerar relatório Word”.';
-            setGeneralReadyFileStatus(statusMessage);
+            setGeneralReadyFileStatus(
+                file.name + ': ' + importedImages.length + ' imagem(ns) importada(s) para "Imagens anexadas". ' +
+                'Os textos não foram importados; use "Adicionar seção" para escrevê-los.'
+            );
         } catch (error) {
-            console.error('Erro ao importar relatório geral:', error);
-            setGeneralReadyFileStatus(error.message || 'Não foi possível interpretar o relatório. Use um arquivo .doc/.docx do sistema ou HTML.', true);
+            console.error('Erro ao extrair imagens do relatório geral:', error);
+            setGeneralReadyFileStatus(error.message || 'Não foi possível extrair as imagens deste arquivo.', true);
         } finally {
             event.target.value = '';
         }
