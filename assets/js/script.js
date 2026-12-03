@@ -677,6 +677,24 @@ function wrapImportedWordHtmlSections(htmlContent) {
         return brMatch[3] + '-' + brMatch[2].padStart(2, '0') + '-' + brMatch[1].padStart(2, '0');
     }
 
+    async function extractImageDataUrlsFromDocx(file) {
+        if (!window.JSZip || typeof window.JSZip.loadAsync !== 'function') {
+            throw new Error('O leitor de arquivos Word não foi carregado. Atualize a página e tente novamente.');
+        }
+
+        const zip = await window.JSZip.loadAsync(file);
+        const mediaFiles = zip.file(/^word\/media\//)
+            .filter(entry => /\.(png|jpe?g|gif|webp|bmp)$/i.test(entry.name))
+            .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+        return Promise.all(mediaFiles.map(async entry => {
+            const extension = entry.name.split('.').pop().toLowerCase();
+            const mimeType = extension === 'jpg' ? 'jpeg' : extension;
+            const base64 = await entry.async('base64');
+            return 'data:image/' + mimeType + ';base64,' + base64;
+        }));
+    }
+
     async function handleGeneralReadyFileUpload(event) {
         const file = event.target.files && event.target.files[0];
         if (!file) return;
@@ -691,15 +709,20 @@ function wrapImportedWordHtmlSections(htmlContent) {
 
         setGeneralReadyFileStatus('Lendo o arquivo e extraindo as imagens...');
         try {
-            const fileContent = isDocx ? await extractHtmlFromGeneratedDocx(file) : await file.text();
-            const parsedDocument = new DOMParser().parseFromString(fileContent, 'text/html');
+            // No DOCX, lê diretamente a pasta word/media para recuperar todas as imagens
+            // incorporadas ao arquivo, inclusive as que o conversor HTML poderia omitir.
+            // Em HTML, recupera as imagens base64 presentes no próprio documento.
+            let imageDataUrls = [];
+            if (isDocx) {
+                imageDataUrls = await extractImageDataUrlsFromDocx(file);
+            } else {
+                const parsedDocument = new DOMParser().parseFromString(await file.text(), 'text/html');
+                imageDataUrls = Array.from(parsedDocument.querySelectorAll('img'))
+                    .map(img => img.getAttribute('src') || img.src || '')
+                    .filter(src => /^data:image\/(?:png|jpe?g|gif|webp);base64,/i.test(src));
+            }
 
-            // Nesta área, o arquivo existente serve como origem das FOTOS.
             // Os textos não são importados: o usuário os adiciona manualmente em "Adicionar seção".
-            const imageElements = Array.from(parsedDocument.querySelectorAll('img'));
-            const imageDataUrls = imageElements
-                .map(img => img.getAttribute('src') || img.src || '')
-                .filter(src => /^data:image\/(?:png|jpe?g|gif|webp);base64,/i.test(src));
 
             const importedImages = await Promise.all(imageDataUrls.map(dataUrl =>
                 new Promise((resolve, reject) => {
