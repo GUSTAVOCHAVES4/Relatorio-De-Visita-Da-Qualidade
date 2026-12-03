@@ -677,22 +677,195 @@ function wrapImportedWordHtmlSections(htmlContent) {
         return brMatch[3] + '-' + brMatch[2].padStart(2, '0') + '-' + brMatch[1].padStart(2, '0');
     }
 
-    async function extractImageDataUrlsFromDocx(file) {
+    function normalizeDocxZipPath(path) {
+        const segments = [];
+        String(path || '').replace(/\\/g, '/').split('/').forEach(part => {
+            if (!part || part === '.') return;
+            if (part === '..') segments.pop();
+            else segments.push(part);
+        });
+        return segments.join('/');
+    }
+
+    function getDocxImageMimeType(path) {
+        const extension = String(path || '').split('.').pop().toLowerCase();
+        const mimeTypes = {
+            png: 'image/png',
+            jpg: 'image/jpeg',
+            jpeg: 'image/jpeg',
+            gif: 'image/gif',
+            webp: 'image/webp',
+            bmp: 'image/bmp'
+        };
+        return mimeTypes[extension] || '';
+    }
+
+    function cropDocxImageDataUrl(dataUrl, crop = {}) {
+        const values = ['l', 't', 'r', 'b'].map(key => {
+            const value = Number(crop[key] || 0);
+            return Number.isFinite(value) ? Math.max(0, Math.min(100000, value)) : 0;
+        });
+        const [left, top, right, bottom] = values;
+        if (values.every(value => value === 0)) return Promise.resolve(dataUrl);
+
+        return new Promise((resolve, reject) => {
+            const image = new Image();
+            image.onload = () => {
+                try {
+                    const sourceX = Math.round(image.naturalWidth * left / 100000);
+                    const sourceY = Math.round(image.naturalHeight * top / 100000);
+                    const sourceWidth = Math.max(1, Math.round(image.naturalWidth * (100000 - left - right) / 100000));
+                    const sourceHeight = Math.max(1, Math.round(image.naturalHeight * (100000 - top - bottom) / 100000));
+                    if (sourceX + sourceWidth > image.naturalWidth || sourceY + sourceHeight > image.naturalHeight) {
+                        throw new Error('Os limites de recorte de uma imagem do Word são inválidos.');
+                    }
+
+                    const canvas = document.createElement('canvas');
+                    canvas.width = sourceWidth;
+                    canvas.height = sourceHeight;
+                    const context = canvas.getContext('2d');
+                    if (!context) throw new Error('Não foi possível preparar uma imagem recortada.');
+                    context.drawImage(image, sourceX, sourceY, sourceWidth, sourceHeight, 0, 0, sourceWidth, sourceHeight);
+                    resolve(canvas.toDataURL('image/png'));
+                } catch (error) {
+                    reject(error);
+                }
+            };
+            image.onerror = () => reject(new Error('Não foi possível abrir uma imagem incorporada no Word.'));
+            image.src = dataUrl;
+        });
+    }
+
+    function getWordParagraphHtml(paragraph) {
+        const wordNamespace = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+
+        function renderNode(node) {
+            if (node.nodeType !== 1) return '';
+            if (node.namespaceURI === wordNamespace) {
+                if (node.localName === 't' || node.localName === 'delText') return escapeHtml(node.textContent || '');
+                if (node.localName === 'tab') return '&emsp;';
+                if (node.localName === 'br' || node.localName === 'cr') return '<br>';
+                if (node.localName === 'pPr' || node.localName === 'rPr') return '';
+                if (node.localName === 'r') {
+                    const properties = node.getElementsByTagNameNS(wordNamespace, 'rPr')[0];
+                    let text = Array.from(node.childNodes).map(renderNode).join('');
+                    if (!text) return '';
+                    if (properties) {
+                        const bold = properties.getElementsByTagNameNS(wordNamespace, 'b')[0];
+                        const italic = properties.getElementsByTagNameNS(wordNamespace, 'i')[0];
+                        const underline = properties.getElementsByTagNameNS(wordNamespace, 'u')[0];
+                        if (bold && bold.getAttributeNS(wordNamespace, 'val') !== '0' && bold.getAttributeNS(wordNamespace, 'val') !== 'false') text = '<strong>' + text + '</strong>';
+                        if (italic && italic.getAttributeNS(wordNamespace, 'val') !== '0' && italic.getAttributeNS(wordNamespace, 'val') !== 'false') text = '<em>' + text + '</em>';
+                        if (underline && underline.getAttributeNS(wordNamespace, 'val') !== 'none') text = '<u>' + text + '</u>';
+                    }
+                    return text;
+                }
+            }
+            return Array.from(node.childNodes || []).map(renderNode).join('');
+        }
+
+        const html = Array.from(paragraph.childNodes).map(renderNode).join('').trim();
+        return html && html.replace(/<[^>]*>/g, '').replace(/&emsp;/g, '').trim() ? '<p>' + html + '</p>' : '';
+    }
+
+    async function extractDocxContent(file) {
         if (!window.JSZip || typeof window.JSZip.loadAsync !== 'function') {
             throw new Error('O leitor de arquivos Word não foi carregado. Atualize a página e tente novamente.');
         }
 
         const zip = await window.JSZip.loadAsync(file);
-        const mediaFiles = zip.file(/^word\/media\//)
-            .filter(entry => /\.(png|jpe?g|gif|webp|bmp)$/i.test(entry.name))
-            .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+        const documentEntry = zip.file('word/document.xml');
+        if (!documentEntry) throw new Error('Não encontrei o conteúdo principal deste arquivo Word.');
 
-        return Promise.all(mediaFiles.map(async entry => {
-            const extension = entry.name.split('.').pop().toLowerCase();
-            const mimeType = extension === 'jpg' ? 'jpeg' : extension;
-            const base64 = await entry.async('base64');
-            return 'data:image/' + mimeType + ';base64,' + base64;
-        }));
+        const documentXml = new DOMParser().parseFromString(await documentEntry.async('string'), 'application/xml');
+        if (documentXml.getElementsByTagName('parsererror').length) {
+            throw new Error('O conteúdo interno do arquivo Word está inválido ou não pôde ser lido.');
+        }
+
+        const relationshipEntry = zip.file('word/_rels/document.xml.rels');
+        const relationshipMap = new Map();
+        if (relationshipEntry) {
+            const relationshipsXml = new DOMParser().parseFromString(await relationshipEntry.async('string'), 'application/xml');
+            const relationshipNodes = Array.from(relationshipsXml.getElementsByTagNameNS(
+                'http://schemas.openxmlformats.org/package/2006/relationships',
+                'Relationship'
+            ));
+            relationshipNodes.forEach(relationship => {
+                relationshipMap.set(relationship.getAttribute('Id'), {
+                    target: relationship.getAttribute('Target'),
+                    external: relationship.getAttribute('TargetMode') === 'External'
+                });
+            });
+        }
+
+        // Percorre cada ocorrência no documento. Isso mantém a ordem e respeita
+        // recortes diferentes quando uma imagem é reutilizada mais de uma vez.
+        const imageNodes = Array.from(documentXml.getElementsByTagNameNS(
+            'http://schemas.openxmlformats.org/drawingml/2006/main',
+            'blip'
+        ));
+        const images = [];
+        for (const imageNode of imageNodes) {
+            const relationshipId = imageNode.getAttributeNS(
+                'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+                'embed'
+            );
+            const relationship = relationshipMap.get(relationshipId);
+            if (!relationship || relationship.external || !relationship.target) continue;
+
+            const imagePath = relationship.target.startsWith('/')
+                ? normalizeDocxZipPath(relationship.target)
+                : normalizeDocxZipPath('word/' + relationship.target);
+            const mimeType = getDocxImageMimeType(imagePath);
+            const imageEntry = zip.file(imagePath);
+            if (!mimeType || !imageEntry) continue;
+
+            let parent = imageNode.parentElement;
+            while (parent && parent.localName !== 'blipFill') parent = parent.parentElement;
+            const sourceRectangle = parent
+                ? parent.getElementsByTagNameNS('http://schemas.openxmlformats.org/drawingml/2006/main', 'srcRect')[0]
+                : null;
+            const crop = sourceRectangle ? {
+                l: sourceRectangle.getAttribute('l') || 0,
+                t: sourceRectangle.getAttribute('t') || 0,
+                r: sourceRectangle.getAttribute('r') || 0,
+                b: sourceRectangle.getAttribute('b') || 0
+            } : {};
+
+            const base64 = await imageEntry.async('base64');
+            images.push({ dataUrl: 'data:' + mimeType + ';base64,' + base64, crop });
+        }
+
+        // Extrai os parágrafos na ordem do documento, inclusive textos em tabelas
+        // e caixas de texto que estejam no XML principal do Word.
+        const paragraphNodes = Array.from(documentXml.getElementsByTagNameNS(
+            'http://schemas.openxmlformats.org/wordprocessingml/2006/main',
+            'p'
+        ));
+        const paragraphs = paragraphNodes.map(getWordParagraphHtml).filter(Boolean);
+
+        return { images, paragraphs };
+    }
+
+    function setGeneralReadyFileStatus(message, isError = false) {
+        if (!generalReadyFileStatus) return;
+        generalReadyFileStatus.textContent = message;
+        generalReadyFileStatus.classList.toggle('error', isError);
+    }
+
+    function clearGeneralReadyFile() {
+        importedGeneralFileName = '';
+        setGeneralReadyFileStatus('Arquivo carregado desvinculado. Os dados atuais foram mantidos no formulário.');
+        generalReportOutput.innerHTML = '';
+    }
+
+    function parseImportedDate(value) {
+        const text = String(value || '').trim();
+        const isoMatch = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (isoMatch) return text;
+        const brMatch = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+        if (!brMatch) return '';
+        return brMatch[3] + '-' + brMatch[2].padStart(2, '0') + '-' + brMatch[1].padStart(2, '0');
     }
 
     async function handleGeneralReadyFileUpload(event) {
@@ -707,55 +880,67 @@ function wrapImportedWordHtmlSections(htmlContent) {
             return;
         }
 
-        setGeneralReadyFileStatus('Lendo o arquivo e extraindo as imagens...');
+        setGeneralReadyFileStatus('Lendo o arquivo, recuperando os recortes das imagens e extraindo o texto...');
         try {
-            // No DOCX, lê diretamente a pasta word/media para recuperar todas as imagens
-            // incorporadas ao arquivo, inclusive as que o conversor HTML poderia omitir.
-            // Em HTML, recupera as imagens base64 presentes no próprio documento.
-            let imageDataUrls = [];
+            let imageItems = [];
+            let textParagraphs = [];
+
             if (isDocx) {
-                imageDataUrls = await extractImageDataUrlsFromDocx(file);
+                const importedContent = await extractDocxContent(file);
+                imageItems = importedContent.images;
+                textParagraphs = importedContent.paragraphs;
             } else {
                 const parsedDocument = new DOMParser().parseFromString(await file.text(), 'text/html');
-                imageDataUrls = Array.from(parsedDocument.querySelectorAll('img'))
+                imageItems = Array.from(parsedDocument.querySelectorAll('img'))
                     .map(img => img.getAttribute('src') || img.src || '')
-                    .filter(src => /^data:image\/(?:png|jpe?g|gif|webp);base64,/i.test(src));
+                    .filter(src => /^data:image\/(?:png|jpe?g|gif|webp);base64,/i.test(src))
+                    .map(dataUrl => ({ dataUrl, crop: {} }));
+                textParagraphs = Array.from(parsedDocument.body.querySelectorAll('h1,h2,h3,h4,p,li'))
+                    .map(element => '<p>' + escapeHtml(element.textContent || '') + '</p>')
+                    .filter(html => html.replace(/<[^>]*>/g, '').trim());
             }
 
-            // Os textos não são importados: o usuário os adiciona manualmente em "Adicionar seção".
-
-            const importedImages = await Promise.all(imageDataUrls.map(dataUrl =>
-                new Promise((resolve, reject) => {
-                    try {
-                        resizeAndCompressImage(dataUrl, 600, (compressedUrl, aspect) => {
-                            if (!compressedUrl) {
-                                reject(new Error('Uma das imagens não pôde ser processada.'));
-                                return;
-                            }
-                            resolve({ url: compressedUrl, aspect: aspect || 1 });
-                        });
-                    } catch (error) {
-                        reject(error);
-                    }
-                })
-            ));
-
-            if (!importedImages.length) {
-                throw new Error('Não encontrei imagens incorporadas neste arquivo. Selecione um .docx com as fotos inseridas no próprio documento.');
+            if (!imageItems.length && !textParagraphs.length) {
+                throw new Error('Não encontrei imagens nem textos importáveis neste arquivo.');
             }
 
-            // Acrescenta as fotos à galeria "Anexar Fotos de Evidência", sem alterar textos ou seções.
-            uploadedImages.push(...importedImages);
+            const importedImages = await Promise.all(imageItems.map(async imageItem => {
+                const croppedDataUrl = await cropDocxImageDataUrl(imageItem.dataUrl, imageItem.crop);
+                return new Promise((resolve, reject) => {
+                    resizeAndCompressImage(croppedDataUrl, 600, (compressedUrl, aspect) => {
+                        if (!compressedUrl) {
+                            reject(new Error('Uma das imagens não pôde ser processada.'));
+                            return;
+                        }
+                        resolve({ url: compressedUrl, aspect: aspect || 1 });
+                    });
+                });
+            }));
+
+            if (importedImages.length) {
+                uploadedImages.push(...importedImages);
+                renderImagePreviews();
+            }
+
+            if (textParagraphs.length) {
+                const baseTitle = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
+                addGeneralSection(baseTitle ? 'Texto importado — ' + baseTitle : 'Texto importado do Word');
+                const importedSection = generalSectionsContainer.lastElementChild;
+                const importedEditor = importedSection && importedSection.querySelector('.general-section-editor');
+                if (importedEditor) importedEditor.innerHTML = textParagraphs.join('');
+            }
+
             importedGeneralFileName = file.name;
-            renderImagePreviews();
-
+            const details = [];
+            if (importedImages.length) details.push(importedImages.length + ' imagem(ns), com os recortes do Word preservados');
+            if (textParagraphs.length) details.push(textParagraphs.length + ' parágrafo(s) em uma seção editável');
             setGeneralReadyFileStatus(
-                file.name + ': ' + importedImages.length + ' imagem(ns) importada(s) para "Imagens anexadas". ' +
-                'Os textos não foram importados; use "Adicionar seção" para escrevê-los.'
+                file.name + ': ' + details.join(' e ') +
+                '. Revise o texto importado, apague o que não quiser manter e continue editando o relatório.'
             );
         } catch (error) {
-            console.error('Erro ao extrair imagens do relatório geral:', error);
-            setGeneralReadyFileStatus(error.message || 'Não foi possível extrair as imagens deste arquivo.', true);
+            console.error('Erro ao importar conteúdo do relatório geral:', error);
+            setGeneralReadyFileStatus(error.message || 'Não foi possível importar este arquivo.', true);
         } finally {
             event.target.value = '';
         }
