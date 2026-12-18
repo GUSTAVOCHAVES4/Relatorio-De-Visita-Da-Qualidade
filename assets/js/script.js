@@ -1204,7 +1204,7 @@ function wrapImportedWordHtmlSections(htmlContent) {
                 const property = rule.slice(0, separator).trim().toLowerCase();
                 const value = rule.slice(separator + 1).trim();
                 if (['color', 'background-color', 'font-size', 'font-family', 'text-align'].includes(property) &&
-                    /^[#(),.%\\w\\s-]+$/i.test(value)) {
+                    /^[#(),.%\w\s-]+$/i.test(value)) {
                     safeStyle.push(property + ': ' + value);
                 }
             });
