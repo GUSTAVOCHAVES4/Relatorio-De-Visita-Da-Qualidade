@@ -1209,9 +1209,11 @@ function wrapImportedWordHtmlSections(htmlContent) {
                 }
             });
             const fontColor = element.tagName === 'FONT' ? element.getAttribute('color') : '';
+            const legacyFontSize = element.tagName === 'FONT' ? element.getAttribute('size') : '';
             [...element.attributes].forEach(attribute => element.removeAttribute(attribute.name));
             if (safeStyle.length) element.setAttribute('style', safeStyle.join('; '));
             if (fontColor && /^#[0-9a-f]{3,8}$/i.test(fontColor)) element.setAttribute('color', fontColor);
+            if (legacyFontSize && /^[1-7]$/.test(legacyFontSize)) element.setAttribute('size', legacyFontSize);
         });
         return parsed.body.innerHTML;
     }
