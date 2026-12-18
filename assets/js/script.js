@@ -1004,6 +1004,40 @@ function wrapImportedWordHtmlSections(htmlContent) {
         window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
+    function saveGeneralEditorSelection(editor) {
+        const selection = window.getSelection();
+        if (selection && selection.rangeCount && editor.contains(selection.anchorNode) && editor.contains(selection.focusNode)) {
+            generalEditorSelection = selection.getRangeAt(0).cloneRange();
+        }
+    }
+
+    function restoreGeneralEditorSelection(editor) {
+        editor.focus();
+        const selection = window.getSelection();
+        if (generalEditorSelection && editor.contains(generalEditorSelection.commonAncestorContainer)) {
+            selection.removeAllRanges();
+            selection.addRange(generalEditorSelection);
+        } else {
+            const range = document.createRange();
+            range.selectNodeContents(editor);
+            range.collapse(false);
+            selection.removeAllRanges();
+            selection.addRange(range);
+        }
+    }
+
+    function runGeneralEditorCommand(editor, command, value = null) {
+        restoreGeneralEditorSelection(editor);
+        document.execCommand(command, false, value);
+        saveGeneralEditorSelection(editor);
+    }
+
+    function insertGeneralEditorText(editor, text) {
+        restoreGeneralEditorSelection(editor);
+        document.execCommand('insertText', false, text);
+        saveGeneralEditorSelection(editor);
+    }
+
     function addGeneralSection(title = 'Observações') {
         generalSectionCounter += 1;
         const section = document.createElement('section');
@@ -1012,36 +1046,80 @@ function wrapImportedWordHtmlSections(htmlContent) {
         section.innerHTML = `
             <div class="general-section-header">
                 <input class="general-section-title" type="text" value="${escapeHtml(title)}" aria-label="Título da seção">
-                <button type="button" class="general-remove-section" title="Remover esta parte">Remover</button>
+                <button type="button" class="general-remove-section" title="Remover esta parte">Remover seção</button>
             </div>
-            <div class="text-toolbar" aria-label="Formatação do texto">
-                <button type="button" data-command="bold" title="Negrito"><b>N</b></button>
-                <button type="button" data-command="italic" title="Itálico"><i>I</i></button>
-                <button type="button" data-command="underline" title="Sublinhado"><u>S</u></button>
-                <button type="button" data-command="insertUnorderedList" title="Lista com marcadores">• Lista</button>
-                <button type="button" data-command="insertOrderedList" title="Lista numerada">1. Lista</button>
-                <button type="button" class="insert-editor-image-btn" title="Inserir imagem nesta seção">🖼 Imagem</button>
+            <div class="text-toolbar" role="toolbar" aria-label="Ferramentas de formatação do texto">
+                <div class="toolbar-group" aria-label="Formatação básica">
+                    <button type="button" data-command="bold" title="Negrito"><b>N</b></button>
+                    <button type="button" data-command="italic" title="Itálico"><i>I</i></button>
+                    <button type="button" data-command="underline" title="Sublinhado"><u>S</u></button>
+                    <button type="button" data-command="strikeThrough" title="Tachado"><s>abc</s></button>
+                </div>
+                <div class="toolbar-group" aria-label="Listas e estrutura">
+                    <button type="button" data-command="insertUnorderedList" title="Lista com marcadores">• Lista</button>
+                    <button type="button" data-command="insertOrderedList" title="Lista numerada">1. Lista</button>
+                    <button type="button" data-command="formatBlock" data-value="blockquote" title="Destacar citação">❝ Citação</button>
+                    <select class="toolbar-select" data-block-format aria-label="Estilo do parágrafo">
+                        <option value="p">Texto normal</option>
+                        <option value="h2">Título</option>
+                        <option value="h3">Subtítulo</option>
+                        <option value="h4">Título menor</option>
+                    </select>
+                </div>
+                <div class="toolbar-group" aria-label="Aparência do texto">
+                    <label class="toolbar-color-label" title="Cor do texto">Cor <input type="color" class="general-editor-color" value="#243447" aria-label="Cor do texto"></label>
+                    <select class="toolbar-select" data-font-size aria-label="Tamanho do texto">
+                        <option value="3">Tamanho normal</option>
+                        <option value="2">Pequeno</option>
+                        <option value="4">Grande</option>
+                        <option value="5">Muito grande</option>
+                    </select>
+                    <button type="button" data-command="justifyLeft" title="Alinhar à esquerda">⇤</button>
+                    <button type="button" data-command="justifyCenter" title="Centralizar">☰</button>
+                    <button type="button" data-command="justifyRight" title="Alinhar à direita">⇥</button>
+                </div>
+                <div class="toolbar-group" aria-label="Inserções">
+                    <button type="button" data-insert-text="✓ " title="Inserir símbolo de concluído">✓</button>
+                    <button type="button" data-insert-text="→ " title="Inserir seta">→</button>
+                    <button type="button" data-insert-text="★ " title="Inserir estrela">★</button>
+                    <button type="button" data-insert-text="§ " title="Inserir símbolo de seção">§</button>
+                    <button type="button" class="insert-editor-image-btn" title="Inserir imagem nesta seção">▧ Imagem</button>
+                </div>
                 <input type="file" class="general-editor-image-input" accept="image/*" hidden>
             </div>
-            <div class="general-section-editor" contenteditable="true" role="textbox" aria-multiline="true" data-placeholder="Escreva as anotações e os principais pontos desta seção..."></div>`;
+            <div class="general-section-editor" contenteditable="true" spellcheck="true" role="textbox" aria-multiline="true" data-placeholder="Escreva as anotações e os principais pontos desta seção..."></div>`;
         section.querySelector('.general-remove-section').addEventListener('click', () => section.remove());
-        section.querySelectorAll('[data-command]').forEach(button => button.addEventListener('click', () => {
-            const editor = section.querySelector('.general-section-editor');
-            editor.focus();
-            document.execCommand(button.dataset.command, false, null);
-        }));
+
         const editor = section.querySelector('.general-section-editor');
+        editor.addEventListener('keyup', () => saveGeneralEditorSelection(editor));
+        editor.addEventListener('mouseup', () => saveGeneralEditorSelection(editor));
+        editor.addEventListener('input', () => saveGeneralEditorSelection(editor));
+
+        section.querySelectorAll('[data-command]').forEach(button => button.addEventListener('mousedown', event => event.preventDefault()));
+        section.querySelectorAll('[data-command]').forEach(button => button.addEventListener('click', () => {
+            const command = button.dataset.command;
+            runGeneralEditorCommand(editor, command, button.dataset.value || null);
+        }));
+        section.querySelector('[data-block-format]').addEventListener('change', event => {
+            runGeneralEditorCommand(editor, 'formatBlock', event.target.value);
+            event.target.value = 'p';
+        });
+        section.querySelector('[data-font-size]').addEventListener('change', event => {
+            runGeneralEditorCommand(editor, 'fontSize', event.target.value);
+            event.target.value = '3';
+        });
+        section.querySelector('.general-editor-color').addEventListener('input', event => {
+            runGeneralEditorCommand(editor, 'foreColor', event.target.value);
+        });
+        section.querySelectorAll('[data-insert-text]').forEach(button => {
+            button.addEventListener('mousedown', event => event.preventDefault());
+            button.addEventListener('click', () => insertGeneralEditorText(editor, button.dataset.insertText));
+        });
+
         const imageInput = section.querySelector('.general-editor-image-input');
+        section.querySelector('.insert-editor-image-btn').addEventListener('mousedown', event => event.preventDefault());
         section.querySelector('.insert-editor-image-btn').addEventListener('click', () => {
-            editor.focus();
-            const selection = window.getSelection();
-            if (selection && selection.rangeCount && editor.contains(selection.anchorNode)) {
-                generalEditorSelection = selection.getRangeAt(0).cloneRange();
-            } else {
-                generalEditorSelection = document.createRange();
-                generalEditorSelection.selectNodeContents(editor);
-                generalEditorSelection.collapse(false);
-            }
+            saveGeneralEditorSelection(editor);
             imageInput.click();
         });
         imageInput.addEventListener('change', event => {
@@ -1096,6 +1174,7 @@ function wrapImportedWordHtmlSections(htmlContent) {
 
     function sanitizeEditorHtml(html) {
         const parsed = new DOMParser().parseFromString(html, 'text/html');
+        const allowedTags = ['B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'UL', 'OL', 'LI', 'BR', 'DIV', 'P', 'H1', 'H2', 'H3', 'H4', 'BLOCKQUOTE', 'HR', 'FONT', 'SPAN', 'SUB', 'SUP'];
         parsed.body.querySelectorAll('*').forEach(element => {
             if (element.tagName === 'IMG') {
                 const imageUrl = element.getAttribute('src') || '';
@@ -1112,11 +1191,27 @@ function wrapImportedWordHtmlSections(htmlContent) {
                 }
                 return;
             }
-            if (!['B', 'STRONG', 'I', 'EM', 'U', 'UL', 'OL', 'LI', 'BR', 'DIV', 'P', 'H3', 'H4', 'BLOCKQUOTE'].includes(element.tagName)) {
+            if (!allowedTags.includes(element.tagName)) {
                 element.replaceWith(...element.childNodes);
-            } else {
-                [...element.attributes].forEach(attribute => element.removeAttribute(attribute.name));
+                return;
             }
+
+            const oldStyle = element.getAttribute('style') || '';
+            const safeStyle = [];
+            oldStyle.split(';').forEach(rule => {
+                const separator = rule.indexOf(':');
+                if (separator < 0) return;
+                const property = rule.slice(0, separator).trim().toLowerCase();
+                const value = rule.slice(separator + 1).trim();
+                if (['color', 'background-color', 'font-size', 'font-family', 'text-align'].includes(property) &&
+                    /^[#(),.%\\w\\s-]+$/i.test(value)) {
+                    safeStyle.push(property + ': ' + value);
+                }
+            });
+            const fontColor = element.tagName === 'FONT' ? element.getAttribute('color') : '';
+            [...element.attributes].forEach(attribute => element.removeAttribute(attribute.name));
+            if (safeStyle.length) element.setAttribute('style', safeStyle.join('; '));
+            if (fontColor && /^#[0-9a-f]{3,8}$/i.test(fontColor)) element.setAttribute('color', fontColor);
         });
         return parsed.body.innerHTML;
     }
