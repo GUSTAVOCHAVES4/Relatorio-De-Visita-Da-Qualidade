@@ -1322,6 +1322,9 @@ tr.avaliacao-pendente .evaluation-cell div {
 
 .general-section-editor {
     min-height: 230px;
+    max-height: none;
+    overflow-y: visible;
+    white-space: normal;
     padding: 16px;
     border: 1px solid #9fb5c6;
     border-radius: 0 0 8px 8px;
